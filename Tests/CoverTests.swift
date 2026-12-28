@@ -277,6 +277,66 @@ final class CoverTests: XCTestCase {
         XCTAssertFalse(report.passed)
         XCTAssertEqual(report.maxAbs, 1)
     }
+
+    // MARK: replacing an existing cover (CLAUDE.md 封面 / 写完自检)
+
+    private func flat(_ value: UInt8) -> [UInt8] { [UInt8](repeating: value, count: 16 * 16 * 4) }
+
+    private func write(_ value: UInt8, to url: URL, verify: ((URL) -> CoverCheck)? = nil) throws -> CoverCheck {
+        try CoverWriter.write(bgra: flat(value), width: 16, height: 16, to: url, format: .png, overwrite: true, verify: verify)
+    }
+
+    /// The check against pixels the file does not hold: it fails.
+    private func failing(_ url: URL) -> CoverCheck {
+        CoverWriter.recheck(url, bgra: flat(1), width: 16, height: 16, format: .png)
+    }
+
+    func testAPassedCoverReplacesTheOldOne() throws {
+        let url = dir.appendingPathComponent("a.png")
+        _ = try write(100, to: url)
+        let check = try write(200, to: url)
+        XCTAssertTrue(check.passed, "\(check.failures)")
+        XCTAssertEqual(check.url, url)
+        XCTAssertNil(check.heldBack)
+        XCTAssertEqual(CoverWriter.readRGB(url)?.rgb.first, 200)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["a.png"], "nothing left beside it")
+    }
+
+    func testAFailedCoverLeavesTheOldOneAndIsKeptBesideIt() throws {
+        let url = dir.appendingPathComponent("a.png")
+        _ = try write(100, to: url)
+        let before = try Data(contentsOf: url)
+        let first = try write(200, to: url, verify: failing), second = try write(201, to: url, verify: failing)
+        XCTAssertEqual(try Data(contentsOf: url), before)
+        for (check, name, value) in [(first, "a_check-failed.png", UInt8(200)), (second, "a_check-failed-2.png", UInt8(201))] {
+            XCTAssertFalse(check.passed)
+            XCTAssertEqual(check.url.lastPathComponent, name)
+            XCTAssertEqual(check.heldBack, url)
+            XCTAssertEqual(CoverWriter.readRGB(check.url)?.rgb.first, value)
+        }
+    }
+
+    func testACoverThatCannotBeReadBackLeavesTheOldOne() throws {
+        let url = dir.appendingPathComponent("a.png")
+        _ = try write(100, to: url)
+        let before = try Data(contentsOf: url)
+        let check = try write(200, to: url) { staged in
+            try? Data("not a picture".utf8).write(to: staged)
+            return self.failing(staged)
+        }
+        XCTAssertEqual(check.failures, ["the written file could not be decoded"])
+        XCTAssertEqual(check.url.lastPathComponent, "a_check-failed.png")
+        XCTAssertEqual(try Data(contentsOf: url), before)
+    }
+
+    func testAFailedNewCoverStaysWhereItWasAskedFor() throws {
+        let url = dir.appendingPathComponent("a.png")
+        let check = try write(200, to: url, verify: failing)
+        XCTAssertFalse(check.passed)
+        XCTAssertEqual(check.url, url)
+        XCTAssertNil(check.heldBack)
+        XCTAssertEqual(CoverWriter.readRGB(url)?.rgb.first, 200)
+    }
 }
 
 private func texture(_ t: MTLTexture) -> [UInt8] {

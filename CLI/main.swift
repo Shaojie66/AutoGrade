@@ -34,7 +34,8 @@ usage: autograde <input> -o <output.mov> [--style fivek] [--cube-dir DIR] [--cut
   --covers DIR  write cover stills: each shot's best frame (sharpness, exposure, faces, motion), the top
                --cover-count (default 3), graded like the video, in each of --cover-aspects
                (3:4 1080x1440, 4:3 1440x1080, 16:9 1920x1080, orig; default 3:4,16:9); PNG unless
-               --cover-format jpeg. Existing files are an error unless --cover-overwrite.
+               --cover-format jpeg. Existing files are an error unless --cover-overwrite, which replaces
+               them only with covers that pass their check.
   --cover-title TEXT  draw this title on every cover (white, black outline), kept clear of the face when it can be;
                --cover-subtitle adds a smaller second line; --cover-template bottom (default), corner or center
   --cover-suggest-titles  print 5 title candidates from DeepSeek and exit (nothing is analysed or written).
@@ -278,6 +279,14 @@ if let s = options.suggest {
     exit(0)
 }
 do {
+    // No write may land on an input or on another output (CLAUDE.md 导出): the names known now are
+    // checked before the long work, all of them again before the first write.
+    let inputs = [options.input] + [options.subtitleFile].compactMap { $0 }
+    let csvURL = options.reframe == nil ? nil : options.reframeCSV
+    let srtURL = options.subtitles == nil || options.subtitles == "burn"
+        ? nil : options.output?.deletingPathExtension().appendingPathExtension("srt")
+    let named = [options.output, csvURL, srtURL].compactMap { $0 }
+    try OutputFiles.checkDistinct(inputs: inputs, outputs: named)
     let engine = try AutoGrader()
     print("autograde \(AutoGrade.version) — \(engine.metal.device.name)")
     for warning in engine.catalog.warnings { print("warning: \(warning)") }
@@ -294,6 +303,7 @@ do {
     print("analyze: decode \(ms(a.decode, a.frames)), yuv→rgb \(ms(a.convert, a.frames)), resize \(ms(a.resize, a.frames)), "
           + "predict \(ms(a.predict, a.frames)), bake \(ms(a.bake, a.frames)), detect+avg \(ms(a.detect, a.frames))")
     var path: CropPath?, subjects: SubjectTrack?
+    var csvText: String?, srtText: String?       // written once every output is known
     if let aspect = options.reframe {
         let track = try engine.detectSubjects(options.input, analysis: analysis)
         subjects = track
@@ -308,7 +318,7 @@ do {
             print(String(format: "  shot %02d: %@, centre %.3f-%.3f", k, mode.rawValue, c.min()!, c.max()!))
         }
         path = p
-        if let csv = options.reframeCSV {
+        if csvURL != nil {
             var text = "frame,seconds,shot,mode,centre,origin_x,origin_y,length_x,length_y,subject,subject_x,subject_y\n"
             for f in 0..<analysis.frameCount {
                 let k = analysis.shotIndex(forFrame: f), o = p.origins[f], s = track.samples[f]
@@ -316,12 +326,12 @@ do {
                                p.modes[k].rawValue, p.centers[f], o.x, o.y, p.length.x, p.length.y,
                                s?.source.rawValue ?? "none", s?.center.x ?? -1, s?.center.y ?? -1)
             }
-            try text.write(to: csv, atomically: true, encoding: .utf8)
+            csvText = text
         }
     }
     // subtitles (CLAUDE.md 字幕): an SRT given, or recognised on this Mac
     var cues: [SubtitleCue]?
-    if let mode = options.subtitles {
+    if options.subtitles != nil {
         if let file = options.subtitleFile {
             let parsed = Subtitles.parseSRT(try String(contentsOf: file, encoding: .utf8))
             for w in parsed.warnings { print("warning: \(file.lastPathComponent): \(w)") }
@@ -347,11 +357,9 @@ do {
             print(String(format: "subtitles: %@, %d tokens -> %d cues in %.2f s", locale.identifier, tokens.count, made.count,
                          CFAbsoluteTimeGetCurrent() - start))
         }
-        if mode != "burn", let cues, let output = options.output {
-            let srt = output.deletingPathExtension().appendingPathExtension("srt")
+        if let srt = srtURL, let cues {
             if FileManager.default.fileExists(atPath: srt.path) { fail("\(srt.path) already exists (refusing to overwrite)") }
-            try Subtitles.srt(cues).write(to: srt, atomically: true, encoding: .utf8)
-            print("wrote \(srt.path)")
+            srtText = Subtitles.srt(cues)
         }
     }
     let outSize = path?.outputSize ?? (info.width, info.height)
@@ -387,6 +395,17 @@ do {
             fail("\(existing.url.path) already exists (refusing to overwrite; --cover-overwrite replaces covers)")
         }
         subjects = scan.track
+    }
+    let cubePrefix = options.input.deletingPathExtension().lastPathComponent
+    let cubeURLs = options.cubeDir.map { dir in
+        analysis.shots.indices.map { dir.appendingPathComponent(AutoGrader.cubeName(prefix: cubePrefix, shot: $0)) }
+    } ?? []
+    try OutputFiles.checkDistinct(inputs: inputs, outputs: named + coverPlan.map(\.url) + cubeURLs)
+    // the first writes
+    if let csvURL, let csvText { try csvText.write(to: csvURL, atomically: true, encoding: .utf8) }
+    if let srtURL, let srtText {
+        try srtText.write(to: srtURL, atomically: true, encoding: .utf8)
+        print("wrote \(srtURL.path)")
     }
     var passed = true
     if let output = options.output {
@@ -446,16 +465,18 @@ do {
             let check = try CoverWriter.write(bgra: bgra, width: w, height: h, to: item.url, format: c.format, overwrite: c.overwrite)
             print(String(format: "cover %d: shot %02d frame %d (pick %.3f, rank %.3f, centre %.2f,%.2f) %@ %dx%d -> %@ — %@",
                          item.rank, pick.shot, pick.frame, pick.pick, pick.rank, centre.x, centre.y, item.aspect.rawValue, w, h,
-                         item.url.lastPathComponent,
+                         check.url.lastPathComponent,
                          check.passed ? (c.format == .png ? "check passed" : String(format: "check passed, mean %.2f", check.meanAbs))
                                       : "CHECK FAILED"))
             for failure in check.failures { print("cover check failed: \(failure)") }
+            if !check.passed {
+                print("cover kept at \(check.url.path)" + (check.heldBack.map { "; \($0.path) was not replaced" } ?? ""))
+            }
             passed = passed && check.passed
         }
     }
     if let dir = options.cubeDir {
-        let prefix = options.input.deletingPathExtension().lastPathComponent
-        let cubes = try engine.writeCubes(analysis, luts: analysis.luts, to: dir, prefix: prefix)
+        let cubes = try engine.writeCubes(analysis, luts: analysis.luts, to: dir, prefix: cubePrefix)
         print("wrote \(cubes.count) .cube to \(dir.path)")
     }
     if !passed { exit(1) }

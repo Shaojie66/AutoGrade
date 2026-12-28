@@ -162,6 +162,19 @@ enum S {
         return Copy(en: "\(path)\n\n\(count) file(s) written and read back.\(notes)",
                     zh: "\(path)\n\n已写入 \(count) 个文件，并逐一读回核对。\(notes)")
     }
+    /// One cover that failed its check: why (the Core's own words) and where it is.
+    static func coverFailure(_ c: CoverCheck) -> Copy {
+        let why = c.failures.joined(separator: "; ")
+        return Copy(en: "\(c.url.path): \(why)" + (c.heldBack.map { ". The existing \($0.lastPathComponent) was not replaced; the new cover was kept at the path above" } ?? ""),
+                    zh: "\(c.url.path)：\(why)" + (c.heldBack.map { "。原有的 \($0.lastPathComponent) 没有替换，新封面保留在上面的位置" } ?? ""))
+    }
+    static func coversStopped(_ e: CoversStopped) -> Copy {
+        let notes = e.failed.map(coverFailure)
+        return Copy(en: (e.reason.map { "Stopped before every cover was written: \($0)" } ?? "Cancelled before every cover was written.")
+                        + "\n\nThese covers failed their check:" + notes.map { "\n• \($0.en)" }.joined(),
+                    zh: (e.reason.map { "没有写完全部封面就停下了：\($0)" } ?? "没有写完全部封面就取消了。")
+                        + "\n\n以下封面自检未通过：" + notes.map { "\n• \($0.zh)" }.joined())
+    }
     static let exportSRT = Copy(en: "Also write an SRT file", zh: "同时导出 SRT 文件")
     static let burnSubtitlesOption = Copy(en: "Burn subtitles into the picture", zh: "把字幕烧录进画面")
     static func replaceSRTTitle(_ name: String) -> Copy { Copy(en: "Replace \(name)?", zh: "替换 \(name)？") }
@@ -245,6 +258,40 @@ enum S {
         let zh = audioPackets.map { "\(frames) 帧，已复制音轨（\($0) 个包）" } ?? "\(frames) 帧，无音轨"
         return Copy(en: "\(path)\n\nChecked: \(en); \(sampled) frames compared with their grade.\(notes)",
                     zh: "\(path)\n\n已自检：\(zh)；抽查 \(sampled) 帧，与调色结果比对。\(notes)")
+    }
+    /// A failed check: what was left alone, and where the new video is.
+    static func exportHeldBack(_ files: [URL], newVideo: URL) -> Copy {
+        let names = files.prefix(3).map(\.lastPathComponent)
+        let more = files.count - names.count
+        return Copy(en: "Because the check failed, these were not replaced or written: \(names.joined(separator: ", "))"
+                        + (more > 0 ? " and \(more) more" : "") + ". The new video was kept at \(newVideo.path)",
+                    zh: "因自检未通过，以下文件没有替换或写入：\(names.joined(separator: "、"))"
+                        + (more > 0 ? " 等 \(files.count) 个" : "") + "。新成片保留在：\(newVideo.path)")
+    }
+    static func checkIncomplete(_ e: CheckIncomplete) -> Copy {
+        Copy(en: "The check could not finish, so \(e.keptOld ? "the existing file was not replaced and " : "")no other file was written. The new video was kept at \(e.file.path)\n\n\(e.reason)",
+             zh: "自检没能完成，\(e.keptOld ? "原文件没有替换，也" : "")没有写入其他文件。新成片保留在：\(e.file.path)\n\n\(e.reason)")
+    }
+    static func replaceFailed(_ e: OutputFiles.ReplaceFailed) -> Copy {
+        var zh = e.replaced ? "新成片已通过自检，并已换到 \(e.output.path)，但替换时系统报错。"
+                            : "新成片已通过自检，但没能替换 \(e.output.path)。"
+        if let new = e.newFile, !e.replaced { zh += "\n新成片在：\(new.path)" }
+        if let old = e.oldFile, old != e.output { zh += "\n原文件在：\(old.path)" }
+        if e.outputMissing { zh += "\n\(e.output.path) 现在是空的。" }
+        if e.newFile == nil || e.oldFile == nil {
+            let lost = e.newFile == nil ? (e.oldFile == nil ? "新成片和原文件" : "新成片") : "原文件"
+            zh += "\n没能找到\(lost)，请查看：\(e.lookAt.map(\.path).joined(separator: "、"))"
+        }
+        return Copy(en: "The new video passed its check. \(e). No SRT or .cube file was written.",
+                    zh: zh + "\n没有写入 SRT 和 .cube。\n\n\(e.reason)")
+    }
+    static let exportReplacedWithError = Copy(en: "The video was replaced, but an error was reported", zh: "视频已替换，但系统报错")
+    static func outputConflict(_ c: OutputFiles.Conflict) -> Copy {
+        c.otherIsInput
+            ? Copy(en: "\(c.output.path) is the open video itself. Nothing was written; choose another name or folder.",
+                   zh: "\(c.output.path) 就是正在处理的原视频。没有写入任何文件，请换一个名称或文件夹。")
+            : Copy(en: "\(c.output.path) and \(c.other.path) lead to the same file. Nothing was written; choose another name or folder.",
+                   zh: "\(c.output.path) 与 \(c.other.path) 指向同一个文件。没有写入任何文件，请换一个名称或文件夹。")
     }
     static let showInFinder = Copy(en: "Show in Finder", zh: "在访达中显示")
     static let replaceCubesTitle = Copy(en: "Replace existing .cube files?", zh: "替换已有的 .cube 文件？")

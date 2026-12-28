@@ -378,7 +378,10 @@ public final class CoverTargets {
 
 /// The check after writing a cover (CLAUDE.md 封面 / 写完自检).
 public struct CoverCheck: Sendable {
-    public let url: URL
+    /// Where the new cover is: the name asked for, or one beside it when a failed check kept it out.
+    public internal(set) var url: URL
+    /// The existing cover that a failed check left as it was.
+    public internal(set) var heldBack: URL?
     public var meanAbs = 0.0           // levels, decoded file vs the pixels written
     public var maxAbs = 0
     public var failures: [String] = []
@@ -402,25 +405,40 @@ public enum CoverWriter {
     }
 
     /// Write packed BGRA8 as 8-bit RGB, tagged sRGB, values unchanged; then read
-    /// it back and compare. A failed check keeps the file and lists why.
+    /// it back and compare. A failed check keeps the file and lists why. An existing cover is
+    /// replaced only by one that passed, like a video (`OutputFiles.settle`).
+    /// `verify` stands in for the check, so that tests can make it fail.
     public static func write(bgra: [UInt8], width: Int, height: Int, to url: URL, format: CoverFormat,
-                             overwrite: Bool = false) throws -> CoverCheck {
+                             overwrite: Bool = false, verify: ((URL) -> CoverCheck)? = nil) throws -> CoverCheck {
         precondition(bgra.count == width * height * 4)
-        if FileManager.default.fileExists(atPath: url.path) {
-            guard overwrite else { throw WriteError.exists(url) }
-        }
+        let replacing = FileManager.default.fileExists(atPath: url.path)
+        if replacing && !overwrite { throw WriteError.exists(url) }
+        let target = replacing ? OutputFiles.staging(for: url) : url
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         guard let provider = CGDataProvider(data: Data(bgra) as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                                   bytesPerRow: width * 4, space: space, bitmapInfo: info, provider: provider,
                                   decode: nil, shouldInterpolate: false, intent: .defaultIntent),
-              let dest = CGImageDestinationCreateWithURL(url as CFURL, format.type.identifier as CFString, 1, nil)
+              let dest = CGImageDestinationCreateWithURL(target as CFURL, format.type.identifier as CFString, 1, nil)
         else { throw WriteError.encode("image setup") }
         let options: [CFString: Any] = format == .jpeg ? [kCGImageDestinationLossyCompressionQuality: Cover.jpegQuality] : [:]
         CGImageDestinationAddImage(dest, image, options as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { throw WriteError.encode("ImageIO finalize") }
-        return recheck(url, bgra: bgra, width: width, height: height, format: format)
+        guard CGImageDestinationFinalize(dest) else {
+            guard FileManager.default.fileExists(atPath: target.path) else { throw WriteError.encode("ImageIO finalize") }
+            let left = replacing ? try OutputFiles.settle(target, replacing: url, passed: false) : url
+            throw WriteError.encode("ImageIO finalize; the unfinished file is \(left.path)")
+        }
+        var report = verify?(target) ?? recheck(target, bgra: bgra, width: width, height: height, format: format)
+        guard replacing else { return report }
+        do {
+            report.url = try OutputFiles.settle(target, replacing: url, passed: report.passed)
+            if !report.passed { report.heldBack = url }
+        } catch let e as OutputFiles.ReplaceFailed {
+            report.url = e.newFile ?? url
+            report.failures.append("\(e)")   // reported with the other covers, which go on
+        }
+        return report
     }
 
     /// Compare a written cover against the pixels it should hold.
