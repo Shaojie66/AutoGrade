@@ -46,6 +46,28 @@ struct ReframeInfo: Sendable {
     let modes: [CropPath.Mode]         // per shot
 }
 
+/// What an export left on disk (CLAUDE.md 导出).
+struct ExportOutcome: Sendable {
+    let report: ExportReport
+    let file: URL              // the new video: where it was asked for, or beside it when a failed check kept it out
+    let heldBack: [URL]        // not replaced or written because the check failed
+}
+
+/// The check itself could not finish. The new video is kept, and nothing else was written.
+struct CheckIncomplete: Error, CustomStringConvertible {
+    let file: URL              // where the new video is
+    let keptOld: Bool          // it was meant to replace a file, which was left alone
+    let reason: String
+    var description: String { "the check could not finish (\(reason)); the new video is \(file.path)" }
+}
+
+/// A cover export that stopped (an error, or cancelled) after some covers had failed their
+/// check: where those were kept must still reach the user.
+struct CoversStopped: Error {
+    let failed: [CoverCheck]
+    let reason: String?        // nil: cancelled
+}
+
 struct PlaybackStats: Sendable {
     let fps: Double
     let dropped: Int
@@ -450,18 +472,25 @@ actor Engine {
         guard let source else { throw VideoError.reader("no video is open") }
         let token = control.begin()
         defer { control.end(token) }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let names = Self.coverNames(source: source, covers: covers, aspects: aspects, format: format)
+        try OutputFiles.checkDistinct(inputs: [source], outputs: names.map { directory.appendingPathComponent($0) })
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var checks: [CoverCheck] = [], n = 0
-        for item in covers {
-            for aspect in aspects {
-                if token.isCancelled { throw Cancelled() }
-                let (bgra, w, h) = try coverPixels(item.candidate, aspect: aspect)
-                checks.append(try CoverWriter.write(bgra: bgra, width: w, height: h, to: directory.appendingPathComponent(names[n]),
-                                                    format: format, overwrite: true))
-                n += 1
-                progress(Double(n) / Double(names.count))
+        do {
+            for item in covers {
+                for aspect in aspects {
+                    if token.isCancelled { throw Cancelled() }
+                    let (bgra, w, h) = try coverPixels(item.candidate, aspect: aspect)
+                    checks.append(try CoverWriter.write(bgra: bgra, width: w, height: h, to: directory.appendingPathComponent(names[n]),
+                                                        format: format, overwrite: true))
+                    n += 1
+                    progress(Double(n) / Double(names.count))
+                }
             }
+        } catch {
+            let failed = checks.filter { !$0.passed }
+            if failed.isEmpty { throw error }
+            throw CoversStopped(failed: failed, reason: error is Cancelled ? nil : "\(error)")
         }
         return checks
     }
@@ -568,16 +597,20 @@ actor Engine {
     /// Writes the graded video (and optionally the .cube files) with the
     /// current strengths, then checks it (CLAUDE.md 导出). Replacing an existing
     /// file is the caller's decision, taken in the save panel; here it means:
-    /// write a temp file beside it, then swap it in, so a failed export never
-    /// destroys the old one. A failed check keeps the file; the report says why.
+    /// write a temp file beside it, then swap it in once the check has passed, so
+    /// a failed export never destroys the old one. A failed check keeps the new
+    /// file under another name; the report says why. The open video itself is
+    /// never a target, confirmed or not.
     func export(to output: URL, codec: OutputCodec, audio: Bool, cubes: URL?, burnSubtitles: Bool, srt: URL?,
                 progress: @escaping @Sendable (Double) -> Void,
-                checking: @escaping @Sendable () -> Void) throws -> ExportReport {
+                checking: @escaping @Sendable () -> Void) throws -> ExportOutcome {
         guard let source, let a = analysis else { throw VideoError.reader("no video is open") }
+        let captions = cues.isEmpty ? nil : srt.map { (url: $0, text: Subtitles.srt(cues)) }
+        let cubeFiles = cubes.map { dir in cubeNames().map { dir.appendingPathComponent($0) } } ?? []
+        try OutputFiles.checkDistinct(inputs: [source], outputs: [output] + [captions?.url].compactMap { $0 } + cubeFiles)
         let token = control.begin()
         defer { control.end(token) }
-        let fm = FileManager.default
-        let replacing = fm.fileExists(atPath: output.path)
+        let replacing = FileManager.default.fileExists(atPath: output.path)
         let target = replacing
             ? output.deletingLastPathComponent().appendingPathComponent(".autograde-\(UUID().uuidString).mov")
             : output
@@ -588,17 +621,44 @@ actor Engine {
             progress(Double(i + 1) / Double(a.frameCount))
         }
         checking()
-        var report = try core.checkExport(target, source: source, analysis: a, luts: finals, render: rendered)
+        var report: ExportReport
+        do {
+            report = try core.checkExport(target, source: source, analysis: a, luts: finals, render: rendered)
+        } catch {
+            throw try Self.incomplete(error, staged: replacing ? target : nil, output: output)
+        }
         report.warnings = rendered.warnings
-        if replacing { _ = try fm.replaceItemAt(output, withItemAt: target) }
-        if let srt, !cues.isEmpty {   // replacing an existing one was confirmed in the interface
-            try Subtitles.srt(cues).write(to: srt, atomically: true, encoding: .utf8)
+        let prefix = source.deletingPathExtension().lastPathComponent
+        return try Self.deliver(report, staged: replacing ? target : nil, output: output, srt: captions, cubes: cubes,
+                                cubeFiles: cubeFiles) { try core.writeCubes(a, luts: finals, to: $0, prefix: prefix) }
+    }
+
+    /// `error` stopped the check: keep the new video and say where it is.
+    nonisolated static func incomplete(_ error: Error, staged: URL?, output: URL) throws -> CheckIncomplete {
+        let file = try staged.map { try OutputFiles.settle($0, replacing: output, passed: false) } ?? output
+        return CheckIncomplete(file: file, keptOld: staged != nil, reason: "\(error)")
+    }
+
+    /// The writes after the check. Passed: everything goes where it was asked for,
+    /// replacing what the interface confirmed. Failed: no existing file is replaced,
+    /// and beside a video that stayed the old one nothing new is written either.
+    nonisolated static func deliver(_ report: ExportReport, staged: URL?, output: URL, srt: (url: URL, text: String)?,
+                                    cubes: URL?, cubeFiles: [URL], writeCubes: (URL) throws -> [URL]) throws -> ExportOutcome {
+        let fm = FileManager.default
+        let file = try staged.map { try OutputFiles.settle($0, replacing: output, passed: report.passed) } ?? output
+        var heldBack = report.passed || staged == nil ? [] : [output]
+        func mayWrite(_ files: [URL]) -> Bool {
+            if report.passed || (staged == nil && !files.contains { fm.fileExists(atPath: $0.path) }) { return true }
+            heldBack += files
+            return false
+        }
+        if let srt, mayWrite([srt.url]) {   // replacing an existing one was confirmed in the interface
+            try srt.text.write(to: srt.url, atomically: true, encoding: .utf8)
         }
 
-        if let cubes {
-            let prefix = source.deletingPathExtension().lastPathComponent
+        if let cubes, mayWrite(cubeFiles) {
             let staging = fm.temporaryDirectory.appendingPathComponent("autograde-cubes-\(UUID().uuidString)")
-            let written = try core.writeCubes(a, luts: finals, to: staging, prefix: prefix)
+            let written = try writeCubes(staging)
             try fm.createDirectory(at: cubes, withIntermediateDirectories: true)
             for file in written {
                 let dest = cubes.appendingPathComponent(file.lastPathComponent)
@@ -610,7 +670,7 @@ actor Engine {
             }
             try? fm.removeItem(at: staging)   // the now-empty staging directory this call made
         }
-        return report
+        return ExportOutcome(report: report, file: file, heldBack: heldBack)
     }
 
     /// Names the .cube export would write, so the interface can ask before replacing.
