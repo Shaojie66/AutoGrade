@@ -91,6 +91,8 @@ final class Project {
     private(set) var offeredTitles: [String] = []
     private(set) var suggestingTitles = false
     private(set) var titleSuggestionError: String?
+    /// New for every `open`, also of the same file: a title request made before it must not touch what came after.
+    private var openID = UUID()
 
     private var coverTitle: CoverTitle? {
         let t = CoverTitle(title: coverTitleText, subtitle: coverSubtitleText.isEmpty ? nil : coverSubtitleText, template: coverTemplate)
@@ -149,6 +151,7 @@ final class Project {
         engine.cancelCurrentJob()
         if compare == .output { compare = .split }   // a new video opens in its own frame
         source = url
+        openID = UUID()
         summary = nil
         strengths = []
         styles = []
@@ -158,6 +161,7 @@ final class Project {
         titleCandidates = []
         offeredTitles = []
         titleSuggestionError = nil
+        suggestingTitles = false   // a request still under way belongs to the video before
         selectedCover = nil
         coverPreview = nil
         coverThumbnails = [:]
@@ -449,19 +453,21 @@ final class Project {
         let shapes = CoverAspect.allCases.filter(coverAspects.contains)
         let aspects = shapes.isEmpty ? Cover.defaultAspects : shapes
         let exclude = anotherBatch ? offeredTitles : [], topic = coverTopicText, transport = titleTransport
+        let id = openID
         suggestingTitles = true
         titleSuggestionError = nil
         Task {
-            defer { suggestingTitles = false }
-            guard let request = await engine.titleRequest(topic: topic, aspects: aspects, exclude: exclude) else { return }
+            defer { if id == openID { suggestingTitles = false } }
+            guard let request = await engine.titleRequest(topic: topic, aspects: aspects, exclude: exclude),
+                  id == openID else { return }   // another video since: send nothing
             do {
                 let titles = try await TitleSuggester.suggest(request, key: key, transport: transport)
+                guard id == openID else { return }
                 titleCandidates = titles
                 offeredTitles = (anotherBatch ? offeredTitles : []) + titles
-            } catch let e as TitleSuggestionError {
-                titleSuggestionError = L(S.titleError(e))
             } catch {
-                titleSuggestionError = L(S.titleError(.network("\(type(of: error))")))
+                guard id == openID else { return }
+                titleSuggestionError = L(S.titleError(error as? TitleSuggestionError ?? .network("\(type(of: error))")))
             }
         }
     }

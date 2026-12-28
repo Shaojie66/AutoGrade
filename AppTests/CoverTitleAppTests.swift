@@ -39,7 +39,12 @@ final class CoverTitleAppTests: XCTestCase {
 
     /// The whole state path: open, find covers, select one, type a title.
     func testSettingTheTitleRedrawsThePreviewWithIt() async throws {
-        let project = Project(stylesDirectory: nil)
+        // its own settings and a memory secret store: the default ones read the real Keychain
+        let suite = "autograde.covertests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = TitleSuggestionSettings(defaults: defaults, secrets: TitleSuggestionAppTests.MemorySecretStore())
+        let project = Project(stylesDirectory: nil, titleSettings: settings)
         project.open(clip)
         try await wait("analysis") { project.phase == .ready }
         project.findCovers()
