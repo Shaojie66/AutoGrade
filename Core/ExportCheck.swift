@@ -27,6 +27,8 @@ public struct ExportReport: Sendable {
     public var audioFrames: (source: Int, export: Int)?
     public var seconds = 0.0
     public var passed: Bool { failures.isEmpty }
+
+    public init() {}
 }
 
 public enum ExportCheck {

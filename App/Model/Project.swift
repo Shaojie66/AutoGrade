@@ -437,8 +437,13 @@ final class Project {
                 lastExport = checks.first?.url
                 alert = Alert(title: failed.isEmpty ? S.coversExported : S.coversCheckFailed,
                               message: L(S.coversSummary(dir.path, count: checks.count,
-                                                         failures: failed.flatMap { c in c.failures.map { "\(c.url.lastPathComponent): \($0)" } })))
+                                                         failures: failed.map { L(S.coverFailure($0)) })))
             } catch is Cancelled {
+            } catch let e as CoversStopped {
+                lastExport = e.failed.first?.url
+                alert = Alert(title: S.coversFailed, message: L(S.coversStopped(e)))
+            } catch let c as OutputFiles.Conflict {
+                alert = Alert(title: S.coversFailed, message: L(S.outputConflict(c)))
             } catch {
                 alert = Alert(title: S.coversFailed, message: "\(error)")
             }
@@ -698,16 +703,26 @@ final class Project {
             exportProgress = 0
             exportChecking = false
             do {
-                let report = try await engine.export(to: output, codec: codec, audio: audio, cubes: cubes,
+                let done = try await engine.export(to: output, codec: codec, audio: audio, cubes: cubes,
                                                      burnSubtitles: burn, srt: srt,
                     progress: { p in Task { @MainActor in if self.exportProgress != nil { self.exportProgress = p } } },
                     checking: { Task { @MainActor in self.exportChecking = true } })
-                lastExport = output
+                let report = done.report
+                lastExport = done.file
                 alert = Alert(title: report.passed ? S.exportDone : S.exportCheckFailed,
-                              message: L(S.exportSummary(output.path, frames: report.videoSamples, sampled: report.frames.count,
+                              message: L(S.exportSummary(done.file.path, frames: report.videoSamples, sampled: report.frames.count,
                                                          audioPackets: report.audioPackets, failures: report.failures,
-                                                         warnings: report.warnings)))
+                                                         warnings: report.warnings))
+                                  + (done.heldBack.isEmpty ? "" : "\n\n" + L(S.exportHeldBack(done.heldBack, newVideo: done.file))))
             } catch is Cancelled {
+            } catch let c as OutputFiles.Conflict {
+                alert = Alert(title: S.exportFailed, message: L(S.outputConflict(c)))
+            } catch let e as CheckIncomplete {
+                lastExport = e.file
+                alert = Alert(title: S.exportCheckFailed, message: L(S.checkIncomplete(e)))
+            } catch let e as OutputFiles.ReplaceFailed {
+                lastExport = e.newFile ?? e.output
+                alert = Alert(title: e.replaced ? S.exportReplacedWithError : S.exportFailed, message: L(S.replaceFailed(e)))
             } catch {
                 alert = Alert(title: S.exportFailed, message: "\(error)")
             }
