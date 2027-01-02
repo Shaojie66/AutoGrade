@@ -382,6 +382,9 @@ public struct CoverCheck: Sendable {
     public internal(set) var url: URL
     /// The existing cover that a failed check left as it was.
     public internal(set) var heldBack: URL?
+    /// The check passed, but the system reported an error while replacing the existing cover
+    /// (also listed in `failures`): not to be reported as a failed check.
+    public var replaceFailed: OutputFiles.ReplaceFailed?
     public var meanAbs = 0.0           // levels, decoded file vs the pixels written
     public var maxAbs = 0
     public var failures: [String] = []
@@ -436,6 +439,7 @@ public enum CoverWriter {
             if !report.passed { report.heldBack = url }
         } catch let e as OutputFiles.ReplaceFailed {
             report.url = e.newFile ?? url
+            report.replaceFailed = e
             report.failures.append("\(e)")   // reported with the other covers, which go on
         }
         return report
