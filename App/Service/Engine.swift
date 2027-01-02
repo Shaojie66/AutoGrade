@@ -62,7 +62,7 @@ struct CheckIncomplete: Error, CustomStringConvertible {
 }
 
 /// A cover export that stopped (an error, or cancelled) after some covers had failed their
-/// check: where those were kept must still reach the user.
+/// check or could not replace the old one: where those were kept must still reach the user.
 struct CoversStopped: Error {
     let failed: [CoverCheck]
     let reason: String?        // nil: cancelled
@@ -484,8 +484,10 @@ actor Engine {
 
     /// Write the chosen covers into `directory` and check each (CLAUDE.md 封面 / 写完自检).
     /// Replacing existing files was confirmed in the interface. Cancellable between files.
+    /// `verify` stands in for the check, so that tests can make it fail.
     func exportCovers(_ covers: [(rank: Int, candidate: Cover.Candidate)], aspects: [CoverAspect], format: CoverFormat,
-                      title: CoverTitle?, to directory: URL, progress: @escaping @Sendable (Double) -> Void) throws -> [CoverCheck] {
+                      title: CoverTitle?, to directory: URL, verify: (@Sendable (URL) -> CoverCheck)? = nil,
+                      progress: @escaping @Sendable (Double) -> Void) throws -> [CoverCheck] {
         guard let source else { throw VideoError.reader("no video is open") }
         let token = control.begin()
         defer { control.end(token) }
@@ -499,7 +501,7 @@ actor Engine {
                     if token.isCancelled { throw Cancelled() }
                     let (bgra, w, h, _) = try coverPixels(item.candidate, aspect: aspect, title: title)
                     checks.append(try CoverWriter.write(bgra: bgra, width: w, height: h, to: directory.appendingPathComponent(names[n]),
-                                                        format: format, overwrite: true))
+                                                        format: format, overwrite: true, verify: verify))
                     n += 1
                     progress(Double(n) / Double(names.count))
                 }

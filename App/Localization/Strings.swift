@@ -157,10 +157,33 @@ enum S {
     }
     static let coversExported = Copy(en: "Covers exported", zh: "封面已导出")
     static let coversCheckFailed = Copy(en: "Covers exported, but a check failed", zh: "封面已导出，但自检未通过")
-    static func coversSummary(_ path: String, count: Int, failures: [String]) -> Copy {
-        let notes = failures.map { "\n• \($0)" }.joined()
-        return Copy(en: "\(path)\n\n\(count) file(s) written and read back.\(notes)",
-                    zh: "\(path)\n\n已写入 \(count) 个文件，并逐一读回核对。\(notes)")
+    static let coversNotReplaced = Copy(en: "Covers exported, but an old cover could not be replaced", zh: "封面已导出，但没能替换旧封面")
+    static let coversReplacedWithError = Copy(en: "The covers were replaced, but an error was reported", zh: "封面已替换，但系统报错")
+    static let coversCheckAndReplaceFailed = Copy(en: "Covers exported, but some failed their check and some had an error while replacing the old cover",
+                                                  zh: "封面已导出，但有的自检未通过，有的替换旧封面时出错")
+    static func coversTitle(_ checks: [CoverCheck]) -> Copy {
+        let errors = checks.compactMap(\.replaceFailed)
+        let checkFailed = checks.contains { !$0.passed && $0.replaceFailed == nil }
+        if errors.isEmpty { return checkFailed ? coversCheckFailed : coversExported }
+        if checkFailed { return coversCheckAndReplaceFailed }
+        return errors.allSatisfy(\.replaced) ? coversReplacedWithError : coversNotReplaced
+    }
+    static func coversSummary(_ path: String, _ checks: [CoverCheck]) -> Copy {
+        let notes = coverNotes(checks)
+        return Copy(en: "\(path)\n\n\(checks.count) file(s) written and read back.\(notes.en)",
+                    zh: "\(path)\n\n已写入 \(checks.count) 个文件，并逐一读回核对。\(notes.zh)")
+    }
+    /// The covers that failed their check, then those that passed it but met an error while
+    /// replacing the old cover: two lists, never one.
+    private static func coverNotes(_ checks: [CoverCheck]) -> Copy {
+        let failed = checks.filter { !$0.passed && $0.replaceFailed == nil }.map(coverFailure)
+        let errors = checks.compactMap(\.replaceFailed).map(coverReplaceFailed)
+        func list(_ heading: String, _ items: [String]) -> String {
+            items.isEmpty ? "" : "\n\n" + heading + items.map { "\n• \($0)" }.joined()
+        }
+        return Copy(en: list("These covers failed their check:", failed.map(\.en))
+                        + list("These covers met an error while replacing the old one:", errors.map(\.en)),
+                    zh: list("以下封面自检未通过：", failed.map(\.zh)) + list("以下封面替换旧封面时出错：", errors.map(\.zh)))
     }
     /// One cover that failed its check: why (the Core's own words) and where it is.
     static func coverFailure(_ c: CoverCheck) -> Copy {
@@ -168,12 +191,16 @@ enum S {
         return Copy(en: "\(c.url.path): \(why)" + (c.heldBack.map { ". The existing \($0.lastPathComponent) was not replaced; the new cover was kept at the path above" } ?? ""),
                     zh: "\(c.url.path)：\(why)" + (c.heldBack.map { "。原有的 \($0.lastPathComponent) 没有替换，新封面保留在上面的位置" } ?? ""))
     }
+    /// One cover that passed its check, but the system reported an error while replacing the old one.
+    static func coverReplaceFailed(_ e: OutputFiles.ReplaceFailed) -> Copy {
+        let kept = e.oldFile == e.output
+        return Copy(en: "The new cover passed its check. \(e)." + (kept ? " The old file is still in place." : ""),
+                    zh: replaceNotes(e, "封面") + (kept ? "\n原文件还在原处。" : "") + "\n系统报错：\(e.reason)")
+    }
     static func coversStopped(_ e: CoversStopped) -> Copy {
-        let notes = e.failed.map(coverFailure)
-        return Copy(en: (e.reason.map { "Stopped before every cover was written: \($0)" } ?? "Cancelled before every cover was written.")
-                        + "\n\nThese covers failed their check:" + notes.map { "\n• \($0.en)" }.joined(),
-                    zh: (e.reason.map { "没有写完全部封面就停下了：\($0)" } ?? "没有写完全部封面就取消了。")
-                        + "\n\n以下封面自检未通过：" + notes.map { "\n• \($0.zh)" }.joined())
+        let notes = coverNotes(e.failed)
+        return Copy(en: (e.reason.map { "Stopped before every cover was written: \($0)" } ?? "Cancelled before every cover was written.") + notes.en,
+                    zh: (e.reason.map { "没有写完全部封面就停下了：\($0)" } ?? "没有写完全部封面就取消了。") + notes.zh)
     }
     static let exportSRT = Copy(en: "Also write an SRT file", zh: "同时导出 SRT 文件")
     static let burnSubtitlesOption = Copy(en: "Burn subtitles into the picture", zh: "把字幕烧录进画面")
@@ -272,18 +299,23 @@ enum S {
         Copy(en: "The check could not finish, so \(e.keptOld ? "the existing file was not replaced and " : "")no other file was written. The new video was kept at \(e.file.path)\n\n\(e.reason)",
              zh: "自检没能完成，\(e.keptOld ? "原文件没有替换，也" : "")没有写入其他文件。新成片保留在：\(e.file.path)\n\n\(e.reason)")
     }
-    static func replaceFailed(_ e: OutputFiles.ReplaceFailed) -> Copy {
-        var zh = e.replaced ? "新成片已通过自检，并已换到 \(e.output.path)，但替换时系统报错。"
-                            : "新成片已通过自检，但没能替换 \(e.output.path)。"
-        if let new = e.newFile, !e.replaced { zh += "\n新成片在：\(new.path)" }
+    /// A new file that passed its check, but met an error while replacing the old one: whether
+    /// it is in place, and where both files are. `kind`: 成片 or 封面.
+    private static func replaceNotes(_ e: OutputFiles.ReplaceFailed, _ kind: String) -> String {
+        var zh = e.replaced ? "新\(kind)已通过自检，并已换到 \(e.output.path)，但替换时系统报错。"
+                            : "新\(kind)已通过自检，但没能替换 \(e.output.path)。"
+        if let new = e.newFile, !e.replaced { zh += "\n新\(kind)在：\(new.path)" }
         if let old = e.oldFile, old != e.output { zh += "\n原文件在：\(old.path)" }
         if e.outputMissing { zh += "\n\(e.output.path) 现在是空的。" }
         if e.newFile == nil || e.oldFile == nil {
-            let lost = e.newFile == nil ? (e.oldFile == nil ? "新成片和原文件" : "新成片") : "原文件"
+            let lost = e.newFile == nil ? (e.oldFile == nil ? "新\(kind)和原文件" : "新\(kind)") : "原文件"
             zh += "\n没能找到\(lost)，请查看：\(e.lookAt.map(\.path).joined(separator: "、"))"
         }
-        return Copy(en: "The new video passed its check. \(e). No SRT or .cube file was written.",
-                    zh: zh + "\n没有写入 SRT 和 .cube。\n\n\(e.reason)")
+        return zh
+    }
+    static func replaceFailed(_ e: OutputFiles.ReplaceFailed) -> Copy {
+        Copy(en: "The new video passed its check. \(e). No SRT or .cube file was written.",
+             zh: replaceNotes(e, "成片") + "\n没有写入 SRT 和 .cube。\n\n\(e.reason)")
     }
     static let exportReplacedWithError = Copy(en: "The video was replaced, but an error was reported", zh: "视频已替换，但系统报错")
     static func outputConflict(_ c: OutputFiles.Conflict) -> Copy {

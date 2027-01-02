@@ -467,9 +467,11 @@ do {
                          item.rank, pick.shot, pick.frame, pick.pick, pick.rank, centre.x, centre.y, item.aspect.rawValue, w, h,
                          check.url.lastPathComponent,
                          check.passed ? (c.format == .png ? "check passed" : String(format: "check passed, mean %.2f", check.meanAbs))
-                                      : "CHECK FAILED"))
-            for failure in check.failures { print("cover check failed: \(failure)") }
-            if !check.passed {
+                                      : check.replaceFailed == nil ? "CHECK FAILED" : "check passed, ERROR WHILE REPLACING"))
+            if let e = check.replaceFailed {
+                print("cover replace error: the new cover passed its check; \(e)" + (e.oldFile == e.output ? "; the old file is still in place" : ""))
+            } else if !check.passed {
+                for failure in check.failures { print("cover check failed: \(failure)") }
                 print("cover kept at \(check.url.path)" + (check.heldBack.map { "; \($0.path) was not replaced" } ?? ""))
             }
             passed = passed && check.passed

@@ -513,11 +513,8 @@ final class Project {
                 let checks = try await engine.exportCovers(chosen, aspects: aspects, format: format, title: title, to: dir) { p in
                     Task { @MainActor in self.busyProgress = p }
                 }
-                let failed = checks.filter { !$0.passed }
                 lastExport = checks.first?.url
-                alert = Alert(title: failed.isEmpty ? S.coversExported : S.coversCheckFailed,
-                              message: L(S.coversSummary(dir.path, count: checks.count,
-                                                         failures: failed.map { L(S.coverFailure($0)) })))
+                alert = Alert(title: S.coversTitle(checks), message: L(S.coversSummary(dir.path, checks)))
             } catch is Cancelled {
             } catch let e as CoversStopped {
                 lastExport = e.failed.first?.url
